@@ -1,31 +1,40 @@
-import json
-import sqlite3
+import os
 import io
-
+import hmac
+import json
+import base64
+import hashlib
+import secrets
+import sqlite3
 from pathlib import Path
 from functools import lru_cache
+from datetime import datetime, timezone
+from typing import Optional
 
 import numpy as np
 import tensorflow as tf
-
 from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 
+from database import migrate as migrate_database
+
 
 # ==========================================
-# KONFIGURASI APLIKASI
+# KONFIGURASI & INISIALISASI AWAL
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 DB_PATH = BASE_DIR / "tani_sehat.db"
 
-AVAILABLE_PLANTS = [
-    "tomat",
-    "jagung",
-    "cabai"
-]
+AVAILABLE_PLANTS = ["tomat", "jagung", "cabai"]
+TOKEN_SECRET = os.getenv("TANI_SEHAT_TOKEN_SECRET", "GANTI_SECRET_INI_SEBELUM_DEPLOY").encode()
+SHIPPING_COST = 12000
+
+# Jalankan migrasi idempotent saat aplikasi mulai. Data lama/riwayat dipertahankan.
+migrate_database()
 
 app = FastAPI(
     title="Tani Sehat API",
@@ -43,418 +52,17 @@ app.add_middleware(
 
 
 # ==========================================
-# KONEKSI DATABASE SQLITE
+# KONEKSI DATABASE SQLITE & AUTENTIKASI
 # ==========================================
 
 def get_db_connection():
     if not DB_PATH.exists():
-        raise FileNotFoundError(
-            f"Database tidak ditemukan: {DB_PATH}"
-        )
+        raise FileNotFoundError(f"Database tidak ditemukan: {DB_PATH}")
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-
     return conn
-
-
-def get_disease_info(plant, class_name):
-    conn = get_db_connection()
-    try:
-        result = conn.execute("""SELECT penyakit.id, penyakit.nama_penyakit,
-            penyakit.kondisi, penyakit.gejala, penyakit.penyebab, penyakit.deskripsi
-            FROM penyakit JOIN tanaman ON penyakit.tanaman_id=tanaman.id
-            WHERE tanaman.kode=? AND penyakit.class_name=?""", (plant, class_name)).fetchone()
-        if not result:
-            return None
-        data = dict(result)
-        data["handling"] = [r[0] for r in conn.execute(
-            "SELECT langkah FROM penanganan WHERE penyakit_id=? ORDER BY urutan,id", (data["id"],))]
-        data["recommended_products"] = [dict(r) for r in conn.execute("""SELECT pr.kode,pr.nama,
-            pr.kategori,pr.harga,pr.harga_promo,pr.stok,pp.catatan
-            FROM penyakit_produk pp JOIN produk pr ON pr.kode=pp.produk_kode
-            WHERE pp.penyakit_id=? AND pr.aktif=1""", (data["id"],))]
-        return data
-    finally:
-        conn.close()
-
-
-def save_prediction(
-    plant,
-    disease_id,
-    image_name,
-    confidence,
-    user_id=None
-):
-    conn = get_db_connection()
-
-    try:
-        conn.execute("""
-            INSERT INTO riwayat_prediksi (
-                tanaman_id, penyakit_id, nama_gambar, confidence, pengguna_id
-            )
-            VALUES ((SELECT id FROM tanaman WHERE kode = ?), ?, ?, ?, ?)
-        """, (
-            plant,
-            disease_id,
-            image_name,
-            confidence,
-            user_id
-        ))
-
-        conn.commit()
-
-    finally:
-        conn.close()
-
-
-# ==========================================
-# MEMBACA CONFIG DAN CLASS NAMES
-# ==========================================
-
-def read_json(file_path):
-    if not file_path.exists():
-        raise FileNotFoundError(
-            f"File tidak ditemukan: {file_path}"
-        )
-
-    with open(file_path, "r", encoding="utf-8") as file:
-        return json.load(file)
-
-
-# ==========================================
-# MEMUAT MODEL DAN CACHE
-# ==========================================
-
-@lru_cache(maxsize=3)
-def load_plant_model(plant_name):
-
-    plant_dir = MODELS_DIR / plant_name
-
-    config_path = plant_dir / "config.json"
-    config = read_json(config_path)
-
-    class_names_path = (
-        plant_dir / config["class_names_file"]
-    )
-
-    class_names = read_json(class_names_path)
-
-    model_path = plant_dir / config["model_file"]
-
-    if not model_path.exists():
-        raise FileNotFoundError(
-            f"Model tidak ditemukan: {model_path}"
-        )
-
-    model = tf.keras.models.load_model(
-        model_path,
-        compile=False
-    )
-
-    return model, config, class_names
-
-
-# ==========================================
-# PREPROCESSING GAMBAR
-# ==========================================
-
-def preprocess_image(image, config):
-
-    input_size = config.get("input_size", [160, 160])
-
-    height = int(input_size[0])
-    width = int(input_size[1])
-
-    image = image.convert("RGB")
-
-    image = image.resize(
-        (width, height),
-        Image.Resampling.BILINEAR
-    )
-
-    image_array = np.array(
-        image,
-        dtype=np.float32
-    )
-
-    preprocessing = config.get(
-        "preprocessing",
-        "rescale_1_255"
-    )
-
-    if preprocessing == "rescale_1_255":
-        image_array = image_array / 255.0
-
-    elif preprocessing == "raw_0_255":
-        # Model Cabai sudah memiliki layer Rescaling internal.
-        pass
-
-    elif preprocessing == "mobilenet_v2":
-        image_array = tf.keras.applications.mobilenet_v2.preprocess_input(
-            image_array
-        )
-
-    else:
-        raise ValueError(
-            f"Preprocessing tidak dikenal: {preprocessing}"
-        )
-
-    image_array = np.expand_dims(
-        image_array,
-        axis=0
-    )
-
-    return image_array
-
-
-# ==========================================
-# ENDPOINT UTAMA
-# ==========================================
-
-@app.get("/")
-def home():
-    return {
-        "message": "Tani Sehat API berjalan",
-        "status": "online",
-        "available_plants": AVAILABLE_PLANTS
-    }
-
-
-# ==========================================
-# DAFTAR TANAMAN
-# ==========================================
-
-@app.get("/plants")
-def get_plants():
-    return {
-        "plants": AVAILABLE_PLANTS
-    }
-
-
-# ==========================================
-# PREDIKSI PENYAKIT TANAMAN
-# ==========================================
-
-@app.post("/predict")
-async def predict(
-    plant: str = Form(...),
-    image: UploadFile = File(...),
-    authorization: str | None = Header(default=None)
-):
-
-    plant = plant.strip().lower()
-
-    if plant not in AVAILABLE_PLANTS:
-        raise HTTPException(
-            status_code=400,
-            detail="Jenis tanaman tidak tersedia."
-        )
-
-    if image.content_type not in [
-        "image/jpeg",
-        "image/png",
-        "image/webp"
-    ]:
-        raise HTTPException(
-            status_code=400,
-            detail="Format gambar harus JPG, PNG, atau WEBP."
-        )
-
-    try:
-        image_bytes = await image.read()
-
-        if not image_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="File gambar kosong."
-            )
-
-        try:
-            pil_image = Image.open(
-                io.BytesIO(image_bytes)
-            )
-
-            pil_image.verify()
-
-            pil_image = Image.open(
-                io.BytesIO(image_bytes)
-            )
-
-        except (UnidentifiedImageError, OSError):
-            raise HTTPException(
-                status_code=400,
-                detail="File bukan gambar yang valid."
-            )
-
-        # Memuat model sesuai tanaman
-        model, config, class_names = load_plant_model(
-            plant
-        )
-
-        # Preprocessing gambar
-        processed_image = preprocess_image(
-            pil_image,
-            config
-        )
-
-        # Prediksi model
-        predictions = model.predict(
-            processed_image,
-            verbose=0
-        )
-
-        probabilities = np.asarray(
-            predictions[0]
-        ).reshape(-1)
-
-        if len(probabilities) != len(class_names):
-            raise ValueError(
-                "Jumlah output model tidak sama dengan jumlah kelas."
-            )
-
-        predicted_index = int(
-            np.argmax(probabilities)
-        )
-
-        predicted_class = class_names[predicted_index]
-
-        confidence = float(
-            probabilities[predicted_index]
-        )
-
-        # Mengambil informasi penyakit dari database
-        disease_info = get_disease_info(
-            plant,
-            predicted_class
-        )
-
-        if disease_info is None:
-            raise HTTPException(
-                status_code=500,
-                detail="Data kelas penyakit belum ditemukan di database."
-            )
-
-        # Menyimpan riwayat prediksi
-        prediction_user_id = authenticated_user(authorization) if authorization else None
-        save_prediction(
-            plant=plant,
-            disease_id=disease_info["id"],
-            image_name=Path(image.filename or "gambar").name,
-            confidence=confidence,
-            user_id=prediction_user_id
-        )
-
-        return {
-            "success": True,
-            "plant": plant,
-            "predicted_class": predicted_class,
-            "disease_name": disease_info["nama_penyakit"],
-            "condition": disease_info["kondisi"],
-            "symptoms": disease_info["gejala"],
-            "cause": disease_info["penyebab"],
-            "description": disease_info["deskripsi"],
-            "handling": disease_info["handling"],
-            "recommended_products": disease_info["recommended_products"],
-            "confidence": round(confidence * 100, 2),
-            "message": "Prediksi berhasil dan riwayat telah disimpan."
-        }
-
-    except HTTPException:
-        raise
-
-    except FileNotFoundError as error:
-        raise HTTPException(
-            status_code=500,
-            detail=str(error)
-        )
-
-    except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Terjadi kesalahan saat prediksi: {str(error)}"
-        )
-
-
-# ==========================================
-# MELIHAT RIWAYAT PREDIKSI
-# ==========================================
-
-@app.get("/history")
-def get_prediction_history(authorization: str | None = Header(default=None)):
-    user_id = authenticated_user(authorization) if authorization else None
-    conn = get_db_connection()
-
-    try:
-        results = conn.execute("""
-            SELECT
-                riwayat_prediksi.id,
-                tanaman.nama AS nama_tanaman,
-                penyakit.nama_penyakit,
-                penyakit.kondisi,
-                penyakit.gejala,
-                penyakit.penyebab,
-                riwayat_prediksi.nama_gambar,
-                ROUND(
-                    riwayat_prediksi.confidence * 100,
-                    2
-                ) AS confidence,
-                riwayat_prediksi.waktu
-            FROM riwayat_prediksi
-            JOIN tanaman
-                ON riwayat_prediksi.tanaman_id = tanaman.id
-            LEFT JOIN penyakit
-                ON riwayat_prediksi.penyakit_id = penyakit.id
-            WHERE riwayat_prediksi.pengguna_id IS ?
-            ORDER BY riwayat_prediksi.waktu DESC
-        """, (user_id,)).fetchall()
-
-        return {
-            "success": True,
-            "total": len(results),
-            "history": [
-                dict(row) for row in results
-            ]
-        }
-
-    finally:
-        conn.close()
-
-
-# ==========================================
-# MENJALANKAN SERVER
-# ==========================================
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(
-        "app:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True
-    )
-# =====================================================================
-# DATABASE MIGRATION + API KATALOG, AKUN, ALAMAT, KERANJANG, PESANAN
-# =====================================================================
-import os
-import hmac
-import base64
-import hashlib
-import secrets
-from datetime import datetime, timezone
-from typing import Optional
-from pydantic import BaseModel, Field
-from fastapi import Header
-
-from database import migrate as migrate_database
-
-# Jalankan migrasi idempotent saat aplikasi mulai. Data lama/riwayat dipertahankan.
-migrate_database()
-
-TOKEN_SECRET = os.getenv("TANI_SEHAT_TOKEN_SECRET", "GANTI_SECRET_INI_SEBELUM_DEPLOY").encode()
-SHIPPING_COST = 12000
 
 
 def create_token(user_id: int) -> str:
@@ -503,6 +111,93 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+def get_disease_info(plant, class_name):
+    conn = get_db_connection()
+    try:
+        result = conn.execute("""SELECT penyakit.id, penyakit.nama_penyakit,
+            penyakit.kondisi, penyakit.gejala, penyakit.penyebab, penyakit.deskripsi
+            FROM penyakit JOIN tanaman ON penyakit.tanaman_id=tanaman.id
+            WHERE tanaman.kode=? AND penyakit.class_name=?""", (plant, class_name)).fetchone()
+        if not result:
+            return None
+        data = dict(result)
+        data["handling"] = [r[0] for r in conn.execute(
+            "SELECT langkah FROM penanganan WHERE penyakit_id=? ORDER BY urutan,id", (data["id"],))]
+        data["recommended_products"] = [dict(r) for r in conn.execute("""SELECT pr.kode,pr.nama,
+            pr.kategori,pr.harga,pr.harga_promo,pr.stok,pp.catatan
+            FROM penyakit_produk pp JOIN produk pr ON pr.kode=pp.produk_kode
+            WHERE pp.penyakit_id=? AND pr.aktif=1""", (data["id"],))]
+        return data
+    finally:
+        conn.close()
+
+
+def save_prediction(plant, disease_id, image_name, confidence, user_id=None):
+    conn = get_db_connection()
+    try:
+        conn.execute("""
+            INSERT INTO riwayat_prediksi (
+                tanaman_id, penyakit_id, nama_gambar, confidence, pengguna_id
+            )
+            VALUES ((SELECT id FROM tanaman WHERE kode = ?), ?, ?, ?, ?)
+        """, (plant, disease_id, image_name, confidence, user_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ==========================================
+# MEMBACA CONFIG, CLASS NAMES & MODEL CACHE
+# ==========================================
+
+def read_json(file_path):
+    if not file_path.exists():
+        raise FileNotFoundError(f"File tidak ditemukan: {file_path}")
+    with open(file_path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+@lru_cache(maxsize=3)
+def load_plant_model(plant_name):
+    plant_dir = MODELS_DIR / plant_name
+    config = read_json(plant_dir / "config.json")
+    class_names = read_json(plant_dir / config["class_names_file"])
+    model_path = plant_dir / config["model_file"]
+
+    if not model_path.exists():
+        raise FileNotFoundError(f"Model tidak ditemukan: {model_path}")
+
+    model = tf.keras.models.load_model(model_path, compile=False)
+    return model, config, class_names
+
+
+def preprocess_image(image, config):
+    input_size = config.get("input_size", [160, 160])
+    height = int(input_size[0])
+    width = int(input_size[1])
+
+    image = image.convert("RGB")
+    image = image.resize((width, height), Image.Resampling.BILINEAR)
+    image_array = np.array(image, dtype=np.float32)
+
+    preprocessing = config.get("preprocessing", "rescale_1_255")
+
+    if preprocessing == "rescale_1_255":
+        image_array = image_array / 255.0
+    elif preprocessing == "raw_0_255":
+        pass
+    elif preprocessing == "mobilenet_v2":
+        image_array = tf.keras.applications.mobilenet_v2.preprocess_input(image_array)
+    else:
+        raise ValueError(f"Preprocessing tidak dikenal: {preprocessing}")
+
+    return np.expand_dims(image_array, axis=0)
+
+
+# ==========================================
+# SCHEMA PYDANTIC
+# ==========================================
+
 class RegisterBody(BaseModel):
     nama: str = Field(min_length=2, max_length=100)
     email: str = Field(min_length=5, max_length=180)
@@ -530,6 +225,140 @@ class OrderBody(BaseModel):
     alamat_id: int
     metode_pembayaran: str = Field(pattern="^(COD|Transfer)$")
 
+
+# ==========================================
+# ENDPOINT UTAMA & PREDIKSI
+# ==========================================
+
+@app.get("/")
+def home():
+    return {
+        "message": "Tani Sehat API berjalan",
+        "status": "online",
+        "available_plants": AVAILABLE_PLANTS
+    }
+
+
+@app.get("/plants")
+def get_plants():
+    return {"plants": AVAILABLE_PLANTS}
+
+
+@app.post("/predict")
+async def predict(
+    plant: str = Form(...),
+    image: UploadFile = File(...),
+    authorization: str | None = Header(default=None)
+):
+    plant = plant.strip().lower()
+
+    if plant not in AVAILABLE_PLANTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Jenis tanaman '{plant}' tidak tersedia."
+        )
+
+    try:
+        image_bytes = await image.read()
+        if not image_bytes:
+            raise HTTPException(status_code=400, detail="File gambar kosong.")
+
+        try:
+            pil_image = Image.open(io.BytesIO(image_bytes))
+            pil_image.verify()
+            pil_image = Image.open(io.BytesIO(image_bytes))
+        except (UnidentifiedImageError, OSError):
+            raise HTTPException(
+                status_code=400,
+                detail="File bukan gambar valid (gunakan JPG, PNG, atau WEBP)."
+            )
+
+        model, config, class_names = load_plant_model(plant)
+        processed_image = preprocess_image(pil_image, config)
+        predictions = model.predict(processed_image, verbose=0)
+        probabilities = np.asarray(predictions[0]).reshape(-1)
+
+        if len(probabilities) != len(class_names):
+            raise ValueError("Jumlah output model tidak sama dengan jumlah kelas.")
+
+        predicted_index = int(np.argmax(probabilities))
+        predicted_class = class_names[predicted_index]
+        confidence = float(probabilities[predicted_index])
+
+        disease_info = get_disease_info(plant, predicted_class)
+        if disease_info is None:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Data kelas '{predicted_class}' untuk '{plant}' belum ada di database."
+            )
+
+        prediction_user_id = authenticated_user(authorization) if authorization else None
+        save_prediction(
+            plant=plant,
+            disease_id=disease_info["id"],
+            image_name=Path(image.filename or "gambar").name,
+            confidence=confidence,
+            user_id=prediction_user_id
+        )
+
+        return {
+            "success": True,
+            "plant": plant,
+            "predicted_class": predicted_class,
+            "disease_name": disease_info["nama_penyakit"],
+            "condition": disease_info["kondisi"],
+            "symptoms": disease_info["gejala"],
+            "cause": disease_info["penyebab"],
+            "description": disease_info["deskripsi"],
+            "handling": disease_info["handling"],
+            "recommended_products": disease_info["recommended_products"],
+            "confidence": round(confidence * 100, 2),
+            "message": "Prediksi berhasil dan riwayat telah disimpan."
+        }
+
+    except HTTPException:
+        raise
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=500, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Terjadi kesalahan saat prediksi: {str(error)}")
+
+
+@app.get("/history")
+def get_prediction_history(authorization: str | None = Header(default=None)):
+    user_id = authenticated_user(authorization) if authorization else None
+    conn = get_db_connection()
+    try:
+        results = conn.execute("""
+            SELECT
+                riwayat_prediksi.id,
+                tanaman.nama AS nama_tanaman,
+                penyakit.nama_penyakit,
+                penyakit.kondisi,
+                penyakit.gejala,
+                penyakit.penyebab,
+                riwayat_prediksi.nama_gambar,
+                ROUND(riwayat_prediksi.confidence * 100, 2) AS confidence,
+                riwayat_prediksi.waktu
+            FROM riwayat_prediksi
+            JOIN tanaman ON riwayat_prediksi.tanaman_id = tanaman.id
+            LEFT JOIN penyakit ON riwayat_prediksi.penyakit_id = penyakit.id
+            WHERE riwayat_prediksi.pengguna_id IS ?
+            ORDER BY riwayat_prediksi.waktu DESC
+        """, (user_id,)).fetchall()
+
+        return {
+            "success": True,
+            "total": len(results),
+            "history": [dict(row) for row in results]
+        }
+    finally:
+        conn.close()
+
+
+# ==========================================
+# API KATALOG, AKUN, ALAMAT, KERANJANG, PESANAN
+# ==========================================
 
 @app.get("/health/db")
 def database_health():
@@ -855,3 +684,18 @@ def get_orders(authorization: Optional[str] = Header(None)):
         return {"success": True, "total": len(output), "orders": output}
     finally:
         conn.close()
+
+
+# ==========================================
+# MENJALANKAN SERVER
+# ==========================================
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True
+    )
